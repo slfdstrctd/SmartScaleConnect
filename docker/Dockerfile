@@ -31,6 +31,8 @@ RUN chmod a+x /run.sh
 
 COPY --from=build /build/scaleconnect /usr/local/bin/
 
-ENTRYPOINT ["/sbin/tini", "--", "/run.sh"]
+ENTRYPOINT ["/sbin/tini", "--"]
 VOLUME /config
 WORKDIR /config
+
+CMD ["/run.sh"]

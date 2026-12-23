@@ -2,40 +2,54 @@ package internal
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"log"
+	"maps"
 	"os"
 	"strings"
 )
 
+const tokensName = "scaleconnect.json"
+
 var tokens = map[string]string{}
 
 func LoadToken(key string) string {
-	key = replaceKey(key)
+	readTokens()
 
-	if len(tokens) == 0 {
-		f, err := os.Open("scaleconnect.json")
-		if err != nil {
-			return ""
-		}
-		defer f.Close()
-
-		_ = json.NewDecoder(f).Decode(&tokens)
-	}
-
-	return tokens[key]
+	return tokens[replaceKey(key)]
 }
 
 func SaveToken(key string, value string) {
-	key = replaceKey(key)
+	readTokens()
 
-	tokens[key] = value
+	tokens[replaceKey(key)] = value
 
-	f, err := os.Create("scaleconnect.json")
+	data, err := json.Marshal(tokens)
+	if err == nil {
+		err = os.WriteFile(tokensName, append(data, '\n'), 0600)
+	}
 	if err != nil {
+		log.Printf("save token error: %v\n", err)
+	}
+}
+
+// readTokens reads the file every time, because another app instance can change it
+func readTokens() {
+	data, err := os.ReadFile(tokensName)
+	if errors.Is(err, fs.ErrNotExist) || err == nil && len(data) == 0 {
 		return
 	}
-	defer f.Close()
 
-	_ = json.NewEncoder(f).Encode(&tokens)
+	var saved map[string]string
+	if err == nil {
+		err = json.Unmarshal(data, &saved)
+	}
+	if err != nil {
+		log.Printf("read tokens error: %v\n", err)
+	}
+
+	maps.Copy(tokens, saved)
 }
 
 func replaceKey(key string) string {

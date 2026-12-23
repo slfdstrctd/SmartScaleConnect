@@ -50,6 +50,8 @@ func main() {
 			log.Fatal(err)
 		}
 
+		internal.EnablePrompt()
+
 		if err = process(data); err != nil {
 			log.Fatal(err)
 		}

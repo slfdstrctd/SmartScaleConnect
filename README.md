@@ -34,10 +34,10 @@ Application for synchronizing smart scale data between different ecosystems.
     * [From: Garmin](#from-garmin)
     * [From: Xiaomi](#from-xiaomi)
     * [From: Mi Fitness](#from-mi-fitness)
+    * [To: Mi Fitness](#to-mi-fitness)
     * [From: Xiaomi Home](#from-xiaomi-home)
     * [From: Zepp Life](#from-zepp-life)
     * [To: Zepp Life](#to-zepp-life)
-    * [To: Mi Fitness](#to-mi-fitness)
     * [From: My TANINA](#from-my-tanina)
     * [From: Picooc](#from-picooc)
     * [From: Fitbit](#from-fitbit)
@@ -153,6 +153,16 @@ Xiaomi scales, depending on the model, are supported in different applications -
   - Get user data: `from: mifitness alex@gmail.com xiaomi-password`
 - Not supported in the **Xiaomi Home** app
 
+**Verification code.** Xiaomi may ask for a captcha or a code from SMS or email. In this case, run the app once in a terminal, without the `-i` and `-r` options:
+
+```shell
+./scaleconnect -c scaleconnect.yaml
+# or
+docker run --rm -it -v "$(pwd)":/config alexxit/smartscaleconnect scaleconnect
+```
+
+The received token will be saved to the `scaleconnect.json` file, and the app will no longer need the code. For the Home Assistant add-on, do this on your computer and put the `scaleconnect.json` file near the `configuration.yaml`. Codes are not supported for **Zepp Life** yet.
+
 ### From: Mi Fitness
 
 Tested on scales:
@@ -203,41 +213,27 @@ sync_yulia_mifitness:
     Weight: 'User == "Yulia" ? Weight : 0'
 ```
 
+### To: Mi Fitness
+
+You can upload data to the main user of [Mi Fitness]. For example, from scales that are only supported in [Xiaomi Home]:
+
+```yaml
+sync_mifitness:
+  from: xiaomihome {username} {password} {region} {scales model}
+  to: mifitness {username} {password} {region}
+  expr:
+    Weight: 'User == "Alex" ? Weight : 0'
+```
+
+- Supported regions are the same as in [From: Mi Fitness](#from-mi-fitness), skip the region for China.
+- Parameters that the source doesn't have are kept in Mi Fitness.
+- For Docker, set the time zone with the `TZ` environment variable.
+
 ### From: Xiaomi Home
 
 Tested on scales:
 
 - **Mi Body Composition Scale S400 EU** (`MJTZC01YM`, `yunmai.scales.ms104`) - getting other users data is supported.
-
-**Authentication.** When authentication requires two-factor verification, you must run the application **interactively** and **provide config file in parameters** (once, to obtain an auth token) so it can prompt you for the verification code. 
-
-**With Docker:**
-```
-docker run --rm -it -v "$(pwd)":/config scaleconnect -c scaleconnect.yaml
-```
-
-**Without Docker:**
-
-```
-go run . -c scaleconnect.yaml
-```
-
-Or build a binary and run it:
-
-```
-go build -o scaleconnect .
-./scaleconnect -c scaleconnect.yaml
-```
-
-Then it will ask for code:
-
-```
-2FA verification required
-Verification code sent to email: ***@email.com
-Enter verification code: <enter your code here>
-```
-
-Your auth token will be written into `scaleconnect.json`
 
 **Example.** Get the data of all users from specific scales and region:
 
@@ -307,29 +303,6 @@ sync_zepp:
     Height: 172
   to: zepp/xiaomi {username} {password}
 ```
-
-### To: Mi Fitness
-
-You can upload data to [Mi Fitness].
-
-**Example.** Upload data to Mi Fitness from CSV (China region):
-
-```yaml
-sync_mifitness:
-  from: csv alex_data.csv
-  to: mifitness {username} {password}
-```
-
-**Example.** Upload data to Mi Fitness from CSV (other region):
-
-```yaml
-sync_mifitness:
-  from: csv alex_data.csv
-  to: mifitness {username} {password} {region}
-```
-
-Supported regions: `de` (Europe), `i2` (India), `ru` (Russia), `sg` (Singapore), `us` (United States).
-
 
 ### From: My TANINA
 

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,104 +29,35 @@ const (
 	AppMiFitness  = "miothealth"
 )
 
-type LoginError struct {
-	Captcha     []byte `json:"captcha,omitempty"`
-	VerifyPhone string `json:"verify_phone,omitempty"`
-	VerifyEmail string `json:"verify_email,omitempty"`
-}
-
-func (l *LoginError) Error() string {
-	return ""
-}
-
 func (c *Client) Login(username, password string) error {
-	res, err := c.client.Get("https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=" + c.sid)
-	if err != nil {
-		return err
-	}
+	var captcha, ick string
 
-	var v1 struct {
-		Qs       string `json:"qs"`
-		Sign     string `json:"_sign"`
-		Sid      string `json:"sid"`
-		Callback string `json:"callback"`
-	}
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal(body, &v1); err != nil {
-		return err
-	}
+	for {
+		res1, err := c.serviceLogin()
+		if err != nil {
+			return err
+		}
 
-	hash := fmt.Sprintf("%X", md5.Sum([]byte(password)))
+		res2, err := c.serviceLogin2(res1, username, password, captcha, ick)
+		if err != nil {
+			return err
+		}
 
-	form := url.Values{
-		"_json":    {"true"},
-		"hash":     {hash},
-		"sid":      {v1.Sid},
-		"callback": {v1.Callback},
-		"_sign":    {v1.Sign},
-		"qs":       {v1.Qs},
-		"user":     {username},
+		switch {
+		case res2.CaptchaURL != "":
+			// a wrong password may come with a captcha too, so don't ask for it endlessly
+			if res2.Code != codeWrongCaptcha && captcha != "" || res2.Code == codeRejected && c.Prompt == nil {
+				return res2.err()
+			}
+			if captcha, ick, err = c.askCaptcha(res2.CaptchaURL); err != nil {
+				return err
+			}
+		case res2.NotificationURL != "":
+			return c.verify(res2.NotificationURL)
+		default:
+			return c.serviceLogin3(res2.Location)
+		}
 	}
-	cookies := "deviceId=" + core.RandString(16, 62)
-
-	if c.auth != nil && c.auth["captcha_code"] != "" {
-		form.Set("captCode", c.auth["captcha_code"])
-		cookies += "; ick=" + c.auth["ick"]
-	}
-
-	req, err := http.NewRequest("POST", "https://account.xiaomi.com/pass/serviceLoginAuth2", strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Cookie", cookies)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	res, err = c.client.Do(req)
-	if err != nil {
-		return err
-	}
-
-	var v2 struct {
-		Ssecurity []byte `json:"ssecurity"`
-		PassToken string `json:"passToken"`
-		Location  string `json:"location"`
-
-		CaptchaURL      string `json:"captchaURL"`
-		NotificationURL string `json:"notificationUrl"`
-	}
-	body, err = readLoginResponse(res)
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal(body, &v2); err != nil {
-		return err
-	}
-
-	c.auth = map[string]string{
-		"username": username,
-		"password": password,
-	}
-
-	if v2.CaptchaURL != "" {
-		return c.getCaptcha(v2.CaptchaURL)
-	}
-
-	if v2.NotificationURL != "" {
-		return c.authStart(v2.NotificationURL)
-	}
-
-	if v2.Location == "" {
-		return fmt.Errorf("xiaomi: %s", body)
-	}
-
-	c.auth = nil
-	c.ssecurity = v2.Ssecurity
-	c.passToken = v2.PassToken
-
-	return c.finishAuth(v2.Location)
 }
 
 type loginResponse1 struct {
@@ -146,28 +78,21 @@ type loginResponse1 struct {
 }
 
 func (c *Client) serviceLogin() (*loginResponse1, error) {
-	res, err := c.client.Get("https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=" + c.sid)
-	if err != nil {
-		return nil, err
-	}
-
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return nil, err
-	}
-
 	var res1 loginResponse1
-	if err = json.Unmarshal(body, &res1); err != nil {
-		return nil, err
-	}
-
-	return &res1, nil
+	_, _, err := c.accountRequest("GET", accountURL+"/pass/serviceLogin?_json=true&sid="+c.sid, "", nil, &res1)
+	return &res1, err
 }
 
+const (
+	codeRejected     = 70016 // wrong username, password or token
+	codeWrongCaptcha = 87001
+)
+
 type loginResponse2 struct {
+	body []byte
 	//Qs             string      `json:"qs"`
 	Ssecurity []byte `json:"ssecurity"`
-	//Code           int         `json:"code"`
+	Code      int    `json:"code"`
 	PassToken string `json:"passToken"`
 	//Description    string      `json:"description"`
 	//SecurityStatus int         `json:"securityStatus"`
@@ -176,14 +101,35 @@ type loginResponse2 struct {
 	//CUserId        string      `json:"cUserId"`
 	//Result         string      `json:"result"`
 	//Psecurity      string      `json:"psecurity"`
-	//CaptchaUrl     interface{} `json:"captchaUrl"`
-	Location string `json:"location"`
+	CaptchaURL      string `json:"captchaUrl"`
+	NotificationURL string `json:"notificationUrl"`
+	Location        string `json:"location"`
 	//Pwd            int         `json:"pwd"`
 	//Child          int         `json:"child"`
 	//Desc           string      `json:"desc"`
 }
 
-func (c *Client) serviceLogin2(res1 *loginResponse1, username, password string) (*loginResponse2, error) {
+func (c *Client) loginRequest(method, url, cookies string, form url.Values) (*loginResponse2, error) {
+	var res2 loginResponse2
+	_, body, err := c.accountRequest(method, url, cookies, form, &res2)
+	if err != nil {
+		return nil, err
+	}
+	res2.body = body
+
+	// a rejected login may have a location of the login page
+	if res2.CaptchaURL == "" && res2.NotificationURL == "" && (res2.Code != 0 || res2.Location == "") {
+		return nil, res2.err()
+	}
+
+	return &res2, nil
+}
+
+func (r *loginResponse2) err() error {
+	return fmt.Errorf("xiaomi: %s", r.body)
+}
+
+func (c *Client) serviceLogin2(res1 *loginResponse1, username, password, captcha, ick string) (*loginResponse2, error) {
 	hash := fmt.Sprintf("%X", md5.Sum([]byte(password)))
 
 	form := url.Values{
@@ -195,29 +141,15 @@ func (c *Client) serviceLogin2(res1 *loginResponse1, username, password string) 
 		"qs":       {res1.Qs},
 		"user":     {username},
 	}
+	cookies := "deviceId=" + core.RandString(16, 62)
 
-	req, err := http.NewRequest(
-		"POST", "https://account.xiaomi.com/pass/serviceLoginAuth2", strings.NewReader(form.Encode()),
-	)
-	if err != nil {
-		return nil, err
+	if captcha != "" {
+		form.Set("captCode", captcha)
+		cookies += "; ick=" + ick
 	}
 
-	req.Header.Set("Cookie", "deviceId="+core.RandString(16, 62))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	res, err := c.client.Do(req)
+	res2, err := c.loginRequest("POST", accountURL+"/pass/serviceLoginAuth2", cookies, form)
 	if err != nil {
-		return nil, err
-	}
-
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return nil, err
-	}
-
-	var res2 loginResponse2
-	if err = json.Unmarshal(body, &res2); err != nil {
 		return nil, err
 	}
 
@@ -225,244 +157,89 @@ func (c *Client) serviceLogin2(res1 *loginResponse1, username, password string) 
 	c.ssecurity = res2.Ssecurity
 	c.userID = res2.UserId
 
-	return &res2, nil
+	return res2, nil
 }
 
-func (c *Client) LoginWithCaptcha(captcha string) error {
-	if c.auth == nil || c.auth["ick"] == "" {
-		return errors.New("wrong login step: captcha not requested")
-	}
+var errServiceToken = errors.New("xiaomi: missing serviceToken")
 
-	c.auth["captcha_code"] = captcha
+func (c *Client) serviceLogin3(location string) error {
+	var cUserID, serviceToken string
 
-	if c.auth["flag"] != "" {
-		return c.sendTicket()
-	}
-
-	return c.Login(c.auth["username"], c.auth["password"])
-}
-
-func (c *Client) LoginWithVerify(ticket string) error {
-	if c.auth == nil || c.auth["flag"] == "" {
-		return errors.New("wrong login step: verification not requested")
-	}
-
-	form := url.Values{
-		"_flag":   {c.auth["flag"]},
-		"ticket":  {ticket},
-		"trust":   {"false"},
-		"_json":   {"true"},
-	}
-
-	req, err := http.NewRequest("POST", "https://account.xiaomi.com/identity/auth/verify"+c.verifyName(), strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
-	}
-
-	req.Header.Set("Cookie", "identity_session="+c.auth["identity_session"])
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	res, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-
-	var v1 struct {
-		Location string `json:"location"`
-	}
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal(body, &v1); err != nil {
-		return err
-	}
-	if v1.Location == "" {
-		return fmt.Errorf("xiaomi: %s", body)
-	}
-
-	return c.finishAuth(v1.Location)
-}
-
-func (c *Client) getCaptcha(captchaURL string) error {
-	res, err := c.client.Get("https://account.xiaomi.com" + captchaURL)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-
-	body, err := io.ReadAll(res.Body)
-	if err != nil {
-		return err
-	}
-
-	c.auth["ick"] = findCookie(res, "ick")
-
-	return &LoginError{
-		Captcha: body,
-	}
-}
-
-func findCookie(res *http.Response, name string) string {
-	for _, cookie := range res.Cookies() {
-		if cookie.Name == name {
-			return cookie.Value
+	for range 2 {
+		res, err := c.client.Get(location)
+		if err != nil {
+			// don't show the link in the logs, because it has a login ticket
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				err = fmt.Errorf("xiaomi: %w", urlErr.Err)
+			}
+			return err
 		}
-	}
-	return ""
-}
+		res.Body.Close()
 
-func (c *Client) authStart(notificationURL string) error {
-	rawURL := strings.Replace(notificationURL, "/fe/service/identity/authStart", "/identity/list", 1)
-	res, err := c.client.Get(rawURL)
-	if err != nil {
-		return err
-	}
+		final := res.Request.URL
 
-	var v1 struct {
-		Code int `json:"code"`
-		Flag int `json:"flag"`
-	}
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal(body, &v1); err != nil {
-		return err
-	}
+		// after verification the auth data is spread over all redirects
+		var chain []*http.Response
+		for ; res != nil; res = res.Request.Response {
+			chain = append(chain, res)
+		}
 
-	c.auth["flag"] = strconv.Itoa(v1.Flag)
-	c.auth["identity_session"] = findCookie(res, "identity_session")
+		for _, res = range slices.Backward(chain) { // from the first to the last
+			for _, cookie := range res.Cookies() {
+				if cookie.Value == "" || cookie.MaxAge < 0 || !cookie.Expires.IsZero() && cookie.Expires.Before(time.Now()) {
+					continue // removed cookie
+				}
 
-	return c.sendTicket()
-}
+				switch cookie.Name {
+				case "userId":
+					if userID, err := strconv.ParseInt(cookie.Value, 10, 64); err == nil {
+						c.userID = userID
+					}
+				case "cUserId":
+					cUserID = cookie.Value
+				case "serviceToken":
+					serviceToken = cookie.Value
+				case "passToken":
+					c.passToken = cookie.Value
+				}
+			}
 
-func (c *Client) verifyName() string {
-	switch c.auth["flag"] {
-	case "4":
-		return "Phone"
-	case "8":
-		return "Email"
-	}
-	return ""
-}
-
-func (c *Client) sendTicket() error {
-	name := c.verifyName()
-	cookies := "identity_session=" + c.auth["identity_session"]
-
-	req, err := http.NewRequest("GET", "https://account.xiaomi.com/identity/auth/verify"+name, nil)
-	if err != nil {
-		return err
-	}
-	req.URL.RawQuery = "_flag=" + c.auth["flag"] + "&_json=true"
-	req.Header.Set("Cookie", cookies)
-
-	res, err := c.client.Do(req)
-	if err != nil {
-		return err
-	}
-
-	var v1 struct {
-		Code        int    `json:"code"`
-		MaskedPhone string `json:"maskedPhone"`
-		MaskedEmail string `json:"maskedEmail"`
-	}
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal(body, &v1); err != nil {
-		return err
-	}
-
-	captCode := c.auth["captcha_code"]
-	if captCode != "" {
-		cookies += "; ick=" + c.auth["ick"]
-	}
-
-	form := url.Values{
-		"_json": {"true"},
-		"icode": {captCode},
-		"retry": {"0"},
-	}
-
-	req, err = http.NewRequest("POST", "https://account.xiaomi.com/identity/auth/send"+name+"Ticket", strings.NewReader(form.Encode()))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Cookie", cookies)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	res, err = c.client.Do(req)
-	if err != nil {
-		return err
-	}
-
-	var v2 struct {
-		Code       int    `json:"code"`
-		CaptchaURL string `json:"captchaURL"`
-	}
-	body, err = readLoginResponse(res)
-	if err != nil {
-		return err
-	}
-	if err = json.Unmarshal(body, &v2); err != nil {
-		return err
-	}
-
-	if v2.CaptchaURL != "" {
-		return c.getCaptcha(v2.CaptchaURL)
-	}
-
-	if v2.Code != 0 {
-		return fmt.Errorf("xiaomi: %s", body)
-	}
-
-	return &LoginError{
-		VerifyPhone: v1.MaskedPhone,
-		VerifyEmail: v1.MaskedEmail,
-	}
-}
-
-func (c *Client) finishAuth(location string) error {
-	res, err := c.client.Get(location)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-
-	var cUserId, serviceToken string
-
-	for res != nil {
-		for _, cookie := range res.Cookies() {
-			switch cookie.Name {
-			case "userId":
-				userID, _ := strconv.ParseInt(cookie.Value, 10, 64)
-				c.userID = userID
-			case "cUserId":
-				cUserId = cookie.Value
-			case "serviceToken":
-				serviceToken = cookie.Value
-			case "passToken":
-				c.passToken = cookie.Value
+			if s := res.Header.Get("Extension-Pragma"); s != "" {
+				var res1 struct {
+					Ssecurity []byte `json:"ssecurity"`
+				}
+				if err = json.Unmarshal([]byte(s), &res1); err != nil {
+					return err
+				}
+				if len(res1.Ssecurity) > 0 {
+					c.ssecurity = res1.Ssecurity
+				}
 			}
 		}
 
-		if s := res.Header.Get("Extension-Pragma"); s != "" {
-			var v1 struct {
-				Ssecurity []byte `json:"ssecurity"`
-			}
-			if err = json.Unmarshal([]byte(s), &v1); err != nil {
-				return err
-			}
-			c.ssecurity = v1.Ssecurity
+		// redirects may stop on a confirmation page, which can be skipped
+		skipURL := final.Query().Get("skipUrl")
+		if serviceToken != "" || skipURL == "" {
+			break
 		}
 
-		res = res.Request.Response
+		u, err := final.Parse(skipURL)
+		if err != nil {
+			return err
+		}
+		location = u.String()
 	}
 
-	c.cookies = fmt.Sprintf("userId=%d; cUserId=%s; serviceToken=%s", c.userID, cUserId, serviceToken)
+	if serviceToken == "" {
+		return errServiceToken
+	}
+
+	if c.userID == 0 || c.passToken == "" || len(c.ssecurity) == 0 {
+		return errors.New("xiaomi: incomplete login response")
+	}
+
+	c.cookies = fmt.Sprintf("userId=%d; cUserId=%s; serviceToken=%s", c.userID, cUserID, serviceToken)
 
 	return nil
 }
@@ -473,9 +250,12 @@ func (c *Client) OAuth2(params, username, password string) (string, error) {
 		return "", err
 	}
 
-	res2, err := c.serviceLogin2(res1, username, password)
+	res2, err := c.serviceLogin2(res1, username, password, "", "")
 	if err != nil {
 		return "", err
+	}
+	if res2.CaptchaURL != "" || res2.NotificationURL != "" {
+		return "", errors.New("xiaomi: captcha or verification code required, not supported for this login")
 	}
 
 	jar, _ := cookiejar.New(nil)
@@ -503,42 +283,18 @@ func (c *Client) OAuth2(params, username, password string) (string, error) {
 }
 
 func (c *Client) oauth2Authorize(params string) (*loginResponse1, error) {
-	res, err := c.client.Get("https://account.xiaomi.com/oauth2/authorize?" + params)
-	if err != nil {
-		return nil, err
-	}
-
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return nil, err
-	}
-
 	var json1 struct {
 		Data struct {
 			OauthLoginUrl string `json:"oauthLoginUrl"`
 		} `json:"data"`
 	}
-
-	if err = json.Unmarshal(body, &json1); err != nil {
-		return nil, err
-	}
-
-	res, err = c.client.Get(json1.Data.OauthLoginUrl)
-	if err != nil {
-		return nil, err
-	}
-
-	body, err = readLoginResponse(res)
-	if err != nil {
+	if _, _, err := c.accountRequest("GET", accountURL+"/oauth2/authorize?"+params, "", nil, &json1); err != nil {
 		return nil, err
 	}
 
 	var res1 loginResponse1
-	if err = json.Unmarshal(body, &res1); err != nil {
-		return nil, err
-	}
-
-	return &res1, nil
+	_, _, err := c.accountRequest("GET", json1.Data.OauthLoginUrl, "", nil, &res1)
+	return &res1, err
 }
 
 func (c *Client) Request(baseURL, apiURL, params string, headers map[string]string) ([]byte, error) {
@@ -621,58 +377,62 @@ func (c *Client) Request(baseURL, apiURL, params string, headers map[string]stri
 func (c *Client) LoginWithToken(token string) error {
 	userID, passToken, _ := strings.Cut(token, ":")
 
-	req, err := http.NewRequest("GET", "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid="+c.sid, nil)
+	cookies := fmt.Sprintf("userId=%s; passToken=%s", userID, passToken)
+	res2, err := c.loginRequest("GET", accountURL+"/pass/serviceLogin?_json=true&sid="+c.sid, cookies, nil)
 	if err != nil {
 		return err
 	}
-
-	req.Header.Set("Cookie", fmt.Sprintf("userId=%s; passToken=%s", userID, passToken))
-
-	res, err := c.client.Do(req)
-	if err != nil {
-		return err
+	if res2.Code != 0 || res2.Location == "" {
+		return res2.err()
 	}
 
-	body, err := readLoginResponse(res)
-	if err != nil {
-		return err
+	c.passToken = passToken
+	if res2.PassToken != "" {
+		c.passToken = res2.PassToken
 	}
-
-	var res2 loginResponse2
-	if err = json.Unmarshal(body, &res2); err != nil {
-		return err
-	}
-
-	c.passToken = res2.PassToken
 	c.ssecurity = res2.Ssecurity
 	c.userID = res2.UserId
 
-	return c.finishAuth(res2.Location)
+	return c.serviceLogin3(res2.Location)
 }
 
 func (c *Client) Token() string {
 	return fmt.Sprintf("%d:%s", c.userID, c.passToken)
 }
 
-func (c *Client) UserToken() (string, string) {
-	return fmt.Sprintf("%d", c.userID), c.passToken
-}
-
 const loginPrefix = "&&&START&&&"
 
-func readLoginResponse(res *http.Response) ([]byte, error) {
+// accountRequest sends a login request and parses the JSON response to v
+func (c *Client) accountRequest(method, url, cookies string, form url.Values, v any) (*http.Response, []byte, error) {
+	req, err := http.NewRequest(method, url, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+
+	res, err := c.client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
 	defer res.Body.Close()
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	if !bytes.HasPrefix(body, []byte(loginPrefix)) {
-		return nil, errors.New("xiaomi: wrong loginPrefix")
+	body, ok := bytes.CutPrefix(body, []byte(loginPrefix))
+	if !ok {
+		return nil, nil, errors.New("xiaomi: wrong loginPrefix")
 	}
 
-	return body[len(loginPrefix):], nil
+	return res, body, json.Unmarshal(body, v)
 }
 
 func GenNonce() []byte {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"os"
 	"slices"
@@ -82,24 +81,12 @@ func getWeights(config string) ([]*core.Weight, error) {
 	case "fitbit":
 		return fitbit.Read(fields[1])
 
-	case AccGarmin, AccTanita:
+	case AccGarmin, AccMiFitness, AccPicooc, AccTanita, AccXiaomi, AccZeppXiaomi:
 		acc, err := GetAccount(fields)
 		if err != nil {
 			return nil, err
 		}
-		return acc.GetAllWeights()
-
-	case AccMiFitness, AccPicooc, AccXiaomi, AccZeppXiaomi:
-		acc, err := GetAccount(fields)
-		if err != nil {
-			return nil, err
-		}
-
-		if len(fields) < 4 {
-			return acc.GetAllWeights()
-		}
-
-		return acc.(core.AccountWithFilter).GetFilterWeights(fields[3])
+		return getAccountWeights(acc, fields)
 
 	case AccXiaomiHome:
 		acc, err := GetAccount(fields)
@@ -114,12 +101,19 @@ func getWeights(config string) ([]*core.Weight, error) {
 	}
 }
 
+func getAccountWeights(acc core.Account, fields []string) ([]*core.Weight, error) {
+	if acc, ok := acc.(core.AccountWithFilter); ok && len(fields) > 3 {
+		return acc.GetFilterWeights(fields[3])
+	}
+	return acc.GetAllWeights()
+}
+
 func SetWeights(config string, src []*core.Weight) error {
 	switch fields := strings.Fields(config); fields[0] {
 	case "csv", "json":
 		return writeFile(config, src)
 
-	case AccGarmin, AccZeppXiaomi, AccMiFitness:
+	case AccGarmin, AccMiFitness, AccZeppXiaomi:
 		return appendAccount(config, src)
 
 	case "json/latest":
@@ -208,14 +202,15 @@ func appendFile(dst, src []*core.Weight) []*core.Weight {
 }
 
 func appendAccount(config string, src []*core.Weight) error {
-	dst, err := GetWeights(config)
+	fields := strings.Fields(config)
+
+	acc, err := GetAccount(fields)
 	if err != nil {
 		return err
 	}
 
-	log.Printf("[sync] Source has %d weights, destination has %d weights", len(src), len(dst))
-
-	acc, err := GetAccount(strings.Fields(config))
+	// important to read and write with the same client, because it remembers the region
+	dst, err := getAccountWeights(acc, fields)
 	if err != nil {
 		return err
 	}
@@ -223,7 +218,6 @@ func appendAccount(config string, src []*core.Weight) error {
 	client := acc.(core.AccountWithAddWeights)
 
 	var add []*core.Weight
-	var skipped, replaced int
 
 	for _, s := range src {
 		i := slices.IndexFunc(dst, func(d *core.Weight) bool {
@@ -238,15 +232,15 @@ func appendAccount(config string, src []*core.Weight) error {
 					return err
 				}
 			} else if !client.Equal(s, d) {
-				// replace
-				replaced++
-				if err = client.DeleteWeight(d); err != nil {
-					return err
+				// replace, Mi Fitness overwrites weights with the same date
+				if _, ok := acc.(*xiaomi.Client); !ok {
+					if err = client.DeleteWeight(d); err != nil {
+						return err
+					}
 				}
 				add = append(add, s)
 			} else {
-				// skip (duplicate)
-				skipped++
+				// skip
 			}
 		} else {
 			if s.Weight > 0 {
@@ -256,8 +250,6 @@ func appendAccount(config string, src []*core.Weight) error {
 			}
 		}
 	}
-
-	log.Printf("[sync] Skipped %d duplicates, replacing %d, adding %d new", skipped, replaced, len(add))
 
 	if len(add) == 0 {
 		return nil
